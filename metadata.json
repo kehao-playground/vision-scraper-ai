@@ -1,0 +1,5 @@
+{
+  "name": "Vision Scraper AI",
+  "description": "A serverless tool that scrapes websites to Markdown and enriches them with AI-generated image descriptions using Gemini 2.5 Vision.",
+  "requestFramePermissions": []
+}
