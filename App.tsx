@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback } from 'react';
 import { v4 as uuidv4 } from 'uuid';
 import { ActivityLog } from './components/ActivityLog';
 import { SettingsPanel } from './components/SettingsPanel';
@@ -10,11 +10,53 @@ import { analyzeImageWithGemini, checkApiKey } from './services/geminiService';
 import { Moon, Sun } from 'lucide-react';
 
 const DEFAULT_CONFIG: AppConfig = {
-  geminiApiKey: process.env.API_KEY || '', // Default to env if available
+  geminiApiKey: '', // Force empty to require manual input for security
   jinaApiKey: '',
   url: '',
   language: Language.ENGLISH,
   model: GEMINI_MODELS[0].value,
+};
+
+// Helper to clean and normalize URLs extracted from Markdown
+const cleanUrl = (url: string, baseUrl?: string): string => {
+  if (!url) return '';
+  try {
+    // 1. Remove markdown escapes (e.g. \) -> ) )
+    let cleaned = url.replace(/\\([()[\]])/g, '$1');
+    
+    // 2. Decode common HTML entities (common in scraped content)
+    cleaned = cleaned
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/&#39;/g, "'");
+
+    // 3. Trim whitespace
+    cleaned = cleaned.trim();
+    
+    // 4. Remove optional title part (e.g. image.png "Title")
+    // Standard markdown puts a space between url and title.
+    const urlPart = cleaned.split(/\s+/)[0];
+
+    // 5. Resolve relative URLs and normalize
+    // If baseUrl is provided and valid, use it.
+    if (baseUrl) {
+       try {
+         // Check if base is valid
+         new URL(baseUrl); 
+         return new URL(urlPart, baseUrl).href;
+       } catch {
+         // If base is invalid or urlPart is already absolute, try parsing urlPart directly
+         return new URL(urlPart).href;
+       }
+    }
+    // Fallback for absolute URLs or if no base is provided
+    return new URL(urlPart).href;
+  } catch (e) {
+    // Fallback: return trimmed original if any parsing failed (e.g. data URLs or weird formats)
+    return url.trim();
+  }
 };
 
 export default function App() {
@@ -36,9 +78,6 @@ export default function App() {
     failed: 0,
     currentSrc: null
   });
-
-  // Track initialization to avoid double logging in Strict Mode
-  const hasInitialized = useRef(false);
 
   // Theme Logic
   useEffect(() => {
@@ -79,18 +118,6 @@ export default function App() {
     }]);
   }, []);
 
-  // Initialization Check
-  useEffect(() => {
-    if (!hasInitialized.current) {
-        hasInitialized.current = true;
-        if (DEFAULT_CONFIG.geminiApiKey) {
-            addLog("System: API Key successfully loaded from environment.", LogLevel.SUCCESS);
-        } else {
-            addLog("System: No environment API Key found. Please enter one manually.", LogLevel.INFO);
-        }
-    }
-  }, [addLog]);
-
   const handleManualMarkdownChange = (newMarkdown: string) => {
     // If user edits, we update both to keep them in sync until next process
     setProcessedMarkdown(newMarkdown);
@@ -114,25 +141,39 @@ export default function App() {
   };
 
   const getBase64FromUrl = async (url: string): Promise<{ base64: string, mimeType: string }> => {
+    const fetchBlob = async (targetUrl: string) => {
+      const response = await fetch(targetUrl);
+      if (!response.ok) throw new Error(`Status: ${response.status}`);
+      return await response.blob();
+    };
+
+    let blob: Blob;
     try {
-      const response = await fetch(url);
-      if (!response.ok) throw new Error(`Failed to fetch image: ${response.statusText}`);
-      const blob = await response.blob();
-      return new Promise((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onloadend = () => {
-          const base64String = reader.result as string;
-          // Split "data:image/png;base64,..."
-          const [header, data] = base64String.split(',');
-          const mimeType = header.match(/:(.*?);/)?.[1] || 'image/png';
-          resolve({ base64: data, mimeType });
-        };
-        reader.onerror = reject;
-        reader.readAsDataURL(blob);
-      });
-    } catch (error) {
-      throw error;
+      // Try direct fetch first
+      blob = await fetchBlob(url);
+    } catch (e) {
+      // If direct fetch fails (CORS or otherwise), try proxy
+      try {
+        // Using corsproxy.io as a fallback
+        const proxyUrl = `https://corsproxy.io/?${encodeURIComponent(url)}`;
+        blob = await fetchBlob(proxyUrl);
+      } catch (proxyError: any) {
+         throw new Error(`Failed to load image. Direct: ${(e as Error).message}, Proxy: ${proxyError.message}`);
+      }
     }
+
+    return new Promise((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onloadend = () => {
+        const base64String = reader.result as string;
+        // Split "data:image/png;base64,..."
+        const [header, data] = base64String.split(',');
+        const mimeType = header.match(/:(.*?);/)?.[1] || 'image/png';
+        resolve({ base64: data, mimeType });
+      };
+      reader.onerror = reject;
+      reader.readAsDataURL(blob);
+    });
   };
 
   const processContent = async () => {
@@ -198,7 +239,10 @@ export default function App() {
       const replacements: { original: string, replacement: string }[] = [];
 
       for (const match of matches) {
-        const [fullMatch, altText, src] = match;
+        const [fullMatch, altText, rawSrc] = match;
+        
+        // Clean and Normalize URL
+        const src = cleanUrl(rawSrc, config.url);
         
         setStats(prev => ({ ...prev, currentSrc: src }));
 
